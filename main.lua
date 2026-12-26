@@ -15,6 +15,8 @@ local function tab(v) return type(v) == 'table' and v or {} end
 -- Класс %s здесь нельзя: байт 0xA0 внутри буквы «Р» местами считается пробелом.
 local function trim(s) return (tostring(s or ''):match('^[ \t\r\n]*(.-)[ \t\r\n]*$')) end
 local function setting(key) return trim(str(jarvis.settings[key])) end
+-- При копировании к ключу цепляются кавычки, пробелы и невидимые знаки, а из них ключ не состоит.
+local function secret(key) return (setting(key):gsub('[^A-Za-z0-9%-_.]', '')) end
 local function now() return jarvis.now() // 1000 end
 
 local function plural(n, one, few, many)
@@ -365,7 +367,7 @@ end
 ---------------------------------------------------------------- Яндекс Расписания
 
 local function yandex(method, query)
-  local key = setting('yandex_key')
+  local key = secret('yandex_key')
   local data, err, body, status = get_json(YANDEX .. method .. '/?format=json&lang=ru_RU&' .. query,
     { headers = { ['User-Agent'] = AGENT['User-Agent'], Authorization = key } })
   if data then return data end
@@ -389,7 +391,7 @@ local function yandex_point(name, suburban)
     local data, err = get_json(url)
     if not data then return nil, 'Яндекс Расписания: ' .. err end
     local first = tab(tab(data[2])[1])
-    if not str(first[1]) then return nil, 'Яндекс Расписания не знают «' .. name .. '»' end
+    if not str(first[1]) then return nil, 'Яндекс Расписания не нашли «' .. name .. '», нужен город или станция' end
     return { code = first[1], name = str(first[2]) or name }
   end)
 end
@@ -514,7 +516,7 @@ end
 
 -- Туту без ключа отдаёт только сегодняшний день, остальные даты — через Яндекс.
 local function suburban(from, to, day, today)
-  local key = setting('yandex_key') ~= ''
+  local key = secret('yandex_key') ~= ''
   local err
   if day == today then
     local a, e1 = tutu_station(from)
@@ -715,7 +717,7 @@ local function train_answer(a)
     end
   end
   if not list or #list == 0 then
-    if setting('yandex_key') == '' then
+    if secret('yandex_key') == '' then
       if not list then return nil, err .. '.' end
       return ('Прямых поездов %s — %s Туту не показывает.'):format(p.name, q.name)
     end
@@ -846,7 +848,7 @@ local function bus_answer(a)
       rows[#rows + 1] = { s = s, dep = dep, arr = s.arr and s.arr + shift, note = not s.days }
     end
   end
-  if #rows == 0 and setting('yandex_key') ~= '' then
+  if #rows == 0 and secret('yandex_key') ~= '' then
     local x, e1 = yandex_point(from)
     local y, e2 = yandex_point(to)
     if not (x and y) then return nil, (e1 or e2) .. '.' end
@@ -893,7 +895,7 @@ local function gis_point(name)
   local q = (name:find(',', 1, true) or city == '') and name or city .. ', ' .. name
   return remember('gp:' .. jarvis.norm(q), function()
     local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&locale=ru_RU&fields=items.point&q='
-      .. jarvis.urlencode(q) .. '&key=' .. jarvis.urlencode(setting('gis_key')))
+      .. jarvis.urlencode(q) .. '&key=' .. jarvis.urlencode(secret('gis_key')))
     if not data then return nil, err end
     local item = tab(tab(tab(data.result).items)[1])
     local point = tab(item.point)
@@ -909,7 +911,7 @@ end
 local function gis_routes(from, to, start)
   return memo(('gis|%s,%s|%s,%s|%d'):format(from.lat, from.lon, to.lat, to.lon, (start or now()) // 60), 60, function()
     local function point(p) return { point = { lat = p.lat, lon = p.lon }, name = p.name } end
-    local data, err = gis('https://routing.api.2gis.com/public_transport/2.0?key=' .. jarvis.urlencode(setting('gis_key')), {
+    local data, err = gis('https://routing.api.2gis.com/public_transport/2.0?key=' .. jarvis.urlencode(secret('gis_key')), {
       method = 'POST',
       headers = { ['User-Agent'] = AGENT['User-Agent'], ['Content-Type'] = 'application/json' },
       body = jarvis.json.encode({
@@ -952,7 +954,7 @@ local function gis_routes(from, to, start)
 end
 
 local function city_bus_answer(a, brief)
-  if setting('gis_key') == '' then
+  if secret('gis_key') == '' then
     return nil, 'Для городских автобусов нужен ключ 2ГИС, впишите его в настройках плагина.'
   end
   local from, to = trim(a.from), trim(a.to)
@@ -1119,6 +1121,14 @@ local function led(dir, search)
   end)
 end
 
+-- Отказ FlightAware: пока он свежий, служба не спрашивается, а табло берётся у самих аэропортов.
+local aero_denied
+
+local function aero_ready()
+  if aero_denied and now() - aero_denied.t >= 600 then aero_denied = nil end
+  return secret('aero_key') ~= '' and not aero_denied
+end
+
 -- FlightAware: одна порция — 15 рейсов и 0,005 доллара. Считаем порции, чтобы не выйти за бесплатные 5 долларов.
 local function aero(path, units)
   local month = iso(day_of(now(), 0)):sub(1, 7)
@@ -1131,7 +1141,7 @@ local function aero(path, units)
   used.n = used.n + units
   jarvis.store.set('aero', used)
   local data, err, _, status = get_json(AERO .. path,
-    { headers = { ['User-Agent'] = AGENT['User-Agent'], ['x-apikey'] = setting('aero_key') } })
+    { headers = { ['User-Agent'] = AGENT['User-Agent'], ['x-apikey'] = secret('aero_key') } })
   if data then
     local pages = tonumber(data.num_pages)
     if pages and pages < units then
@@ -1140,7 +1150,13 @@ local function aero(path, units)
     end
     return data
   end
-  if status == 401 or status == 403 then return nil, 'FlightAware не принял ключ, проверьте его в настройках плагина' end
+  if status == 401 or status == 403 then
+    used.n = used.n - units -- отклонённые запросы ничего не стоят
+    jarvis.store.set('aero', used)
+    aero_denied = { t = now(), text = status == 401 and 'FlightAware не принял ключ, скопируйте его заново из кабинета AeroAPI'
+      or 'FlightAware закрыл доступ этому ключу, проверьте тариф и оплату в кабинете AeroAPI' }
+    return nil, aero_denied.text
+  end
   if status == 429 then return nil, 'FlightAware просит подождать минуту' end
   if status == 400 or status == 404 then return nil, 'FlightAware ничего не нашёл' end
   return nil, 'FlightAware: ' .. err
@@ -1231,8 +1247,12 @@ local function status_text(f, arrival)
   return text or f.est and 'по расписанию' or nil
 end
 
-local function flight_line(f, arrival, planned)
-  local line = f.num .. (arrival and ' из: ' or ' в: ') .. (f.english and city_ru(f.code) or f.city or 'неизвестно')
+-- brief — фразу сразу произнесут, поэтому английские названия FlightAware переводим по справочнику.
+-- Модели хватает английского названия с кодом: пятнадцать запросов к справочнику заняли бы секунды.
+local function flight_line(f, arrival, planned, brief)
+  local city = f.city or 'неизвестно'
+  if f.english then city = brief and city_ru(f.code) or f.code and city .. ' (' .. f.code .. ')' or city end
+  local line = f.num .. (arrival and ' из: ' or ' в: ') .. city
   if f.sched then line = line .. ', по плану ' .. time_of(f, f.sched) end
   local st = not planned and status_text(f, arrival)
   if st then line = line .. ', ' .. st end
@@ -1245,20 +1265,23 @@ end
 -- Источник табло. Лицензия FlightAware запрещает смешивать их данные с другими живыми табло,
 -- поэтому с ключом FlightAware спрашиваем только его.
 local function board(place, dir, since, till, search)
-  if setting('aero_key') ~= '' then
+  if aero_ready() then
     local list, err = aero_board(place.code, dir, since, till, search and 4 or 1)
-    return list, err or 'FlightAware'
+    -- Отказали в доступе — данных FlightAware у нас нет, смешивать нечего.
+    if list or not aero_denied then return list, err or 'FlightAware' end
   end
+  local note = aero_denied and '. ' .. aero_denied.text or ''
   if place.code == 'SVO' then
     local list, err = svo(dir, since, till)
-    return list, err or 'табло Шереметьева'
+    return list, (err or 'табло Шереметьева') .. note
   elseif place.code == 'LED' then
     local list, err = led(dir, search)
-    return list, err or 'табло Пулкова'
-  elseif setting('yandex_key') ~= '' then
+    return list, (err or 'табло Пулкова') .. note
+  elseif secret('yandex_key') ~= '' then
     local list, err = yandex_board(place.code, dir, day_of(since, home(since)))
-    return list, err or 'Яндекс Расписания, без учёта задержек', true
+    return list, (err or 'Яндекс Расписания, без учёта задержек') .. note, true
   end
+  if aero_denied then return nil, aero_denied.text end
   return nil, 'Живое табло без ключа есть только для Шереметьева и Пулкова. Чтобы видеть '
     .. place.name .. ' и другие аэропорты мира, впишите в настройках плагина ключ FlightAware'
 end
@@ -1292,11 +1315,16 @@ local function board_answer(a, brief)
   local rows = {}
   local want = jarvis.norm(city)
   if (utf8.len(want) or 0) > 4 then want = cut(want, utf8.len(want) - 1) end
+  local codes = {} -- FlightAware сверяем по кодам: в Лондоне, например, их пять
+  if city ~= '' and list[1] and list[1].english then
+    local target = airport(city)
+    for _, x in ipairs(tab(tab(target).many)) do codes[x[1]] = true end
+    if target and target.code then codes[target.code] = true end
+  end
   for _, f in ipairs(list) do
     local when = f.act or f.est or f.sched
     if when and not f.share and when >= since and f.sched <= till then
-      local city_name = f.english and want ~= '' and city_ru(f.code) or f.city
-      if want == '' or jarvis.norm(city_name or ''):find(want, 1, true) or f.code == city:upper() then rows[#rows + 1] = f end
+      if want == '' or codes[f.code or ''] or jarvis.norm(f.city or ''):find(want, 1, true) or f.code == city:upper() then rows[#rows + 1] = f end
     end
   end
   table.sort(rows, function(x, y) return x.sched < y.sched end)
@@ -1310,10 +1338,11 @@ local function board_answer(a, brief)
     for _, f in ipairs(rows) do if not f.act and #next_rows < limit() then next_rows[#next_rows + 1] = f end end
     if #next_rows > 0 then rows = next_rows end
     local out = {}
-    for i = 1, math.min(#rows, limit()) do out[i] = flight_line(rows[i], arrival, planned) end
+    for i = 1, math.min(#rows, limit()) do out[i] = flight_line(rows[i], arrival, planned, true) end
     return place.name .. ', ' .. what .. '. ' .. table.concat(out, '. ') .. '.' .. (planned and ' Это план, без учёта задержек.' or '')
   end
-  local out = { ('%s (%s), %s. Сейчас %s. Время местное для аэропорта.'):format(place.name, place.code, what, hm(t, off)) }
+  local out = { ('%s (%s), %s. Время местное для аэропорта, там сейчас %s.')
+    :format(place.name, place.code, what, time_of(rows[1], t)) }
   for i = 1, math.min(#rows, 15) do out[#out + 1] = flight_line(rows[i], arrival, planned) end
   if #rows > 15 then out[#out + 1] = ('И ещё %d.'):format(#rows - 15) end
   out[#out + 1] = 'Источник: ' .. source .. '.'
@@ -1324,12 +1353,15 @@ local function flight_answer(a)
   local id, digits = flight_no(a.flight)
   if not id then return nil, 'Не понял номер рейса.' end
   local t = now()
-  if setting('aero_key') ~= '' then
+  local data, err
+  if aero_ready() then
     if id == digits then return nil, 'Назовите номер вместе с кодом авиакомпании, например SU 1334.' end
-    local data, err = memo('fl|' .. id, 180, function()
+    data, err = memo('fl|' .. id, 180, function()
       return aero(('/flights/%s?ident_type=designator&max_pages=1&start=%s&end=%s'):format(id, utc(t - 86400), utc(t + 129600)), 1)
     end)
-    if not data then return nil, err .. '.' end
+    if not data and not aero_denied then return nil, err .. '.' end
+  end
+  if data then
     local best, gap
     for _, f in ipairs(tab(data.flights)) do
       local dep, arr = aero_flight(f, false), aero_flight(f, true)
@@ -1345,7 +1377,8 @@ local function flight_answer(a)
       best[1].sched and day_name(day_of(best[1].sched, best[1].off or 0), day_of(t, home(t))) or '',
       flight_line(best[1], false), flight_line(best[2], true))
   end
-  local out, seen, err = {}, {}, nil
+  local out, seen = {}, {}
+  err = nil
   local function look(list, e, arrival, where)
     if not list then err = err or e return end
     for _, f in ipairs(list) do
@@ -1370,6 +1403,7 @@ local function flight_answer(a)
     return table.concat(out, '\n')
   end
   if err then return nil, err .. '.' end
+  if aero_denied then return nil, aero_denied.text .. '. На табло Шереметьева и Пулкова рейса ' .. id .. ' нет.' end
   return nil, 'Рейса ' .. id .. ' нет на табло Шереметьева и Пулкова. Для остальных аэропортов нужен ключ FlightAware в настройках плагина.'
 end
 
@@ -1382,7 +1416,7 @@ local function between_answer(a)
   local day = parse_day(a.date, today)
   if not day then return nil, 'Не понял дату.' end
   if day < today then return nil, 'Этот день уже прошёл.' end
-  if setting('yandex_key') == '' then
+  if secret('yandex_key') == '' then
     if day == today then return board_answer({ airport = from, direction = 'departure', city = to, time_after = a.time_after }) end
     return nil, 'Рейсы на другие дни вижу только с ключом Яндекс Расписаний. Бесплатный ключ впишите в настройках плагина.'
   end
@@ -1484,7 +1518,7 @@ end
 -- Автобус без маршрута из настроек может быть и городским, и дальним: такое решает модель.
 local function bus_command(text)
   local ask, tail = split(text, COACH)
-  if not ask or ask.date or ask.which or setting('gis_key') == '' then return nil end
+  if not ask or ask.date or ask.which or secret('gis_key') == '' then return nil end
   local mine = tail == '' and routes('buses')[1] or favourite('buses', tail)
   if not mine then return nil end
   return { from = mine.from, to = mine.to }
@@ -1514,9 +1548,9 @@ local function status()
   local parts = {}
   local r = routes()[1]
   if r then parts[#parts + 1] = r.from .. ' — ' .. r.to end
-  parts[#parts + 1] = 'Яндекс: ' .. (setting('yandex_key') ~= '' and 'ключ есть' or 'без ключа')
-  if setting('gis_key') ~= '' then parts[#parts + 1] = '2ГИС: ключ есть' end
-  parts[#parts + 1] = 'табло: ' .. (setting('aero_key') ~= '' and 'весь мир' or 'Шереметьево и Пулково')
+  parts[#parts + 1] = 'Яндекс: ' .. (secret('yandex_key') ~= '' and 'ключ есть' or 'без ключа')
+  if secret('gis_key') ~= '' then parts[#parts + 1] = '2ГИС: ключ есть' end
+  parts[#parts + 1] = 'табло: ' .. (secret('aero_key') ~= '' and 'весь мир' or 'Шереметьево и Пулково')
   jarvis.status(table.concat(parts, ', '))
 end
 
@@ -1536,11 +1570,11 @@ local function check()
   else
     out[#out + 1] = 'Маршрут электрички не задан.'
   end
-  if setting('yandex_key') ~= '' then
+  if secret('yandex_key') ~= '' then
     local list, err = yandex_board('SVO', 'departure', day_of(now(), 10800))
     out[#out + 1] = list and 'Яндекс Расписания: ключ работает.' or err .. '.'
   end
-  if setting('gis_key') ~= '' then
+  if secret('gis_key') ~= '' then
     local mine = routes('buses')[1]
     if mine then
       local text, err = city_bus_answer(mine, true)
@@ -1550,7 +1584,8 @@ local function check()
       out[#out + 1] = p and '2ГИС: ключ работает.' or err .. '.'
     end
   end
-  if setting('aero_key') ~= '' then
+  if secret('aero_key') ~= '' then
+    aero_denied = nil
     local list, err = aero_board('IST', 'departure', now(), now() + 7200, 1)
     local used = tab(jarvis.store.get('aero'))
     out[#out + 1] = list and ('FlightAware: ключ работает, за месяц запросов: %d.'):format(used.n or 0) or err .. '.'
@@ -1561,7 +1596,7 @@ end
 return {
   init = status,
   configure = function()
-    cache, order = {}, {}
+    cache, order, aero_denied = {}, {}, nil
     status()
   end,
   panel_action = check,

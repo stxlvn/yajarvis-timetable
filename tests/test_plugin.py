@@ -264,10 +264,49 @@ class Air(unittest.TestCase):
             aero('1985', '2026-12-26T19:30:00Z', '2026-12-26T20:15:00Z'), aero('7', '2026-12-26T20:00:00Z', '2026-12-26T20:00:00Z', cancelled=True)]}))
         p = make(web, {'aero_key': 'a-key'})
         text = p.tool('airport_board', airport='Стамбул', direction='departure')
-        self.assertIn('TK1985 в: Лондон, по плану 22:30, вылет ожидается в 23:15, позже плана на 45 минут, выход F5', text)
-        self.assertIn('TK7 в: Лондон, по плану 23:00, отменён', text)
+        self.assertIn('Время местное для аэропорта, там сейчас 22:00', text)
+        self.assertEqual(web.count('places2'), 1, 'города не переводятся по одному')
+        self.assertIn('TK1985 в: London (LHR), по плану 22:30, вылет ожидается в 23:15, позже плана на 45 минут, выход F5', text)
+        self.assertIn('TK7 в: London (LHR), по плану 23:00, отменён', text)
         self.assertEqual(next(x for x in web.seen if 'aeroapi' in x[1])[2]['x-apikey'], 'a-key')
         self.assertEqual(json.loads(p.store['aero']), {'month': '2026-12', 'n': 1})
+
+    def test_voice_and_city_filter(self):
+        web = Web(PLACES, ('scheduled_departures', {'num_pages': 1, 'scheduled_departures': [
+            aero('1985', '2026-12-26T19:30:00Z', '2026-12-26T19:30:00Z'),
+            aero('9', '2026-12-26T19:40:00Z', '2026-12-26T19:40:00Z', destination={'code_iata': 'KZN', 'city': 'Kazan', 'timezone': 'Europe/Moscow'})]}))
+        p = make(web, {'aero_key': 'k'})
+        self.assertIn('TK1985 в: Лондон, по плану 22:30', p.say('табло новый'))
+        text = p.tool('airport_board', airport='IST', direction='departure', city='Лондон')
+        self.assertIn('TK1985', text)
+        self.assertNotIn('TK9', text)
+
+    def test_local_clock_abroad(self):
+        web = Web(PLACES, ('scheduled_departures', {'num_pages': 1, 'scheduled_departures': [
+            aero('1', '2026-12-26T19:30:00Z', '2026-12-26T19:30:00Z', tz='America/New_York')]}))
+        self.assertIn('там сейчас 14:00', make(web, {'aero_key': 'k'}).tool('airport_board', airport='IST', direction='departure'))
+
+    def test_rejected_key_keeps_official_boards(self):
+        svo = ('svo.su', {'pagination': {'totalItems': 1}, 'items': [
+            {'co': {'code': 'SU'}, 'flt': '10', 't_st': '2026-12-26T22:30:00+03:00', 'vip_status_rus': 'Регистрация идет', 'mar2': {'city': 'Казань'}}]})
+        for code, words in ((401, 'не принял ключ'), (403, 'закрыл доступ')):
+            web = Web(PLACES, svo, ('aeroapi', (code, {'title': 'x', 'status': code})))
+            p = make(web, {'aero_key': 'k'})
+            text = p.tool('airport_board', airport='SVO', direction='departure')
+            self.assertIn('SU 10 в: Казань', text)
+            self.assertIn(words, text)
+            self.assertIn('SU 10', p.tool('flight_status', flight='SU10'))
+            self.assertIn(words, p.tool('airport_board', airport='IST', direction='departure'))
+            self.assertEqual(web.count('aeroapi'), 1, 'после отказа служба не спрашивается заново')
+            self.assertEqual(json.loads(p.store['aero'])['n'], 0)
+            p.exports['configure'](p.table({}))
+            p.tool('airport_board', airport='IST', direction='departure')
+            self.assertEqual(web.count('aeroapi'), 2, 'новые настройки — новая попытка')
+
+    def test_copied_key_is_cleaned(self):
+        web = Web(PLACES, ('scheduled_departures', {'num_pages': 1, 'scheduled_departures': []}))
+        make(web, {'aero_key': ' «aB3-x_9»\u200b\u00a0\n'}).tool('airport_board', airport='IST', direction='departure')
+        self.assertEqual(next(x for x in web.seen if 'aeroapi' in x[1])[2]['x-apikey'], 'aB3-x_9')
 
     def test_one_live_source_only(self):
         # Лицензия FlightAware не даёт смешивать их данные с другими табло.
@@ -288,7 +327,7 @@ class Air(unittest.TestCase):
         text = make(web, {'aero_key': 'k'}).tool('flight_status', flight='tk 1985')
         self.assertIn('вылет сегодня', text)
         self.assertIn('вылетел в 21:05', text)
-        self.assertIn('из: Стамбул, по плану 23:00, в полёте, прилёт ожидается в 23:40, позже плана на 40 минут, терминал 4, багажная лента 7', text)
+        self.assertIn('из: Istanbul (IST), по плану 23:00, в полёте, прилёт ожидается в 23:40, позже плана на 40 минут, терминал 4, багажная лента 7', text)
 
     def test_sheremetyevo(self):
         def item(num, st, et=None, at=None, status='', main='', city='Казань'):
