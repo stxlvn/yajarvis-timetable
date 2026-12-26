@@ -56,3 +56,7 @@ python tests/test_plugin.py     # проверки без сети
 python tests/stand.py --live    # ответы на живых данных
 ./build.ps1                     # собрать jarvis-plugin.zip
 ```
+
+## Лицензия
+
+[GPL 3.0](LICENSE) или любая более поздняя версия (GPL-3.0-or-later). Лицензия относится к коду плагина, данные принадлежат своим источникам.
