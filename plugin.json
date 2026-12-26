@@ -1,0 +1,186 @@
+{
+  "id": "timetable",
+  "name": "Джарвис.Расписания",
+  "version": "1.0.0",
+  "description": "Электрички, поезда, автобусы и самолёты: расписания Туту и Яндекса, живое табло аэропортов. «Когда ближайшая электричка?», «табло Шереметьево», «автобусы в Тулу завтра».",
+  "author": "stxlvn",
+  "homepage": "https://github.com/stxlvn/yajarvis-timetable",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "info",
+  "icon": "icon.svg",
+  "min_core": "0.11.2",
+  "provides": [
+    "tools",
+    "commands"
+  ],
+  "permissions": [
+    "tools",
+    "commands",
+    "network",
+    "storage"
+  ],
+  "network_allow": [
+    "www.tutu.ru",
+    "bus.tutu.ru",
+    "api.rasp.yandex-net.ru",
+    "suggests.rasp.yandex.net",
+    "catalog.api.2gis.com",
+    "routing.api.2gis.com",
+    "autocomplete.travelpayouts.com",
+    "svo.su",
+    "pulkovoairport.ru",
+    "aeroapi.flightaware.com"
+  ],
+  "settings": [
+    {
+      "key": "routes",
+      "label": "Мои электрички",
+      "type": "table",
+      "reorder": true,
+      "max_items": 20,
+      "add_label": "Добавить маршрут",
+      "hint": "Первая строка отвечает на «когда ближайшая электричка?». Название — слова после «электричка»: «домой», «на работу».",
+      "columns": [
+        {
+          "key": "name",
+          "label": "Название"
+        },
+        {
+          "key": "from",
+          "label": "Откуда"
+        },
+        {
+          "key": "to",
+          "label": "Куда"
+        }
+      ],
+      "fields": [
+        {
+          "key": "name",
+          "label": "Название",
+          "type": "text",
+          "hint": "Например: домой"
+        },
+        {
+          "key": "from",
+          "label": "Откуда",
+          "type": "text",
+          "hint": "Станция, например: Мытищи"
+        },
+        {
+          "key": "to",
+          "label": "Куда",
+          "type": "text",
+          "hint": "Станция, например: Москва Ярославская"
+        }
+      ]
+    },
+    {
+      "key": "buses",
+      "label": "Мои городские автобусы",
+      "type": "table",
+      "reorder": true,
+      "max_items": 20,
+      "add_label": "Добавить маршрут",
+      "hint": "Нужен ключ 2ГИС. Первая строка отвечает на «когда ближайший автобус?». Город берётся из настроек колонки, другой пишите через запятую: «Тула, вокзал».",
+      "columns": [
+        {
+          "key": "name",
+          "label": "Название"
+        },
+        {
+          "key": "from",
+          "label": "Откуда"
+        },
+        {
+          "key": "to",
+          "label": "Куда"
+        }
+      ],
+      "fields": [
+        {
+          "key": "name",
+          "label": "Название",
+          "type": "text",
+          "hint": "Например: до метро"
+        },
+        {
+          "key": "from",
+          "label": "Откуда",
+          "type": "text",
+          "hint": "Остановка, адрес или место"
+        },
+        {
+          "key": "to",
+          "label": "Куда",
+          "type": "text",
+          "hint": "Остановка, адрес или место"
+        }
+      ]
+    },
+    {
+      "key": "walk",
+      "label": "Дорога до станции, минут",
+      "type": "number",
+      "min": 0,
+      "max": 90,
+      "default": 0,
+      "hint": "Электрички, на которые уже не успеть, плагин пропустит"
+    },
+    {
+      "key": "count",
+      "label": "Сколько рейсов называть",
+      "type": "number",
+      "min": 1,
+      "max": 5,
+      "default": 3
+    },
+    {
+      "key": "airport",
+      "label": "Мой аэропорт",
+      "type": "text",
+      "hint": "Для вопроса без названия: «Джарвис, табло вылета». Например: Шереметьево"
+    },
+    {
+      "key": "yandex_key",
+      "label": "Ключ Яндекс Расписаний",
+      "type": "password",
+      "hint": "Бесплатный ключ: developer.tech.yandex.ru, API Яндекс Расписаний. Нужен для электричек и самолётов на другие дни. Данные предоставлены сервисом Яндекс.Расписания: https://rasp.yandex.ru/"
+    },
+    {
+      "key": "gis_key",
+      "label": "Ключ 2ГИС",
+      "type": "password",
+      "hint": "Городские автобусы, троллейбусы и трамваи. Пробный ключ на месяц — в кабинете platform.2gis.ru, дальше доступ платный"
+    },
+    {
+      "key": "aero_key",
+      "label": "Ключ FlightAware AeroAPI",
+      "type": "password",
+      "hint": "Живое табло аэропортов всего мира. Тариф Personal, для личного использования: flightaware.com/aeroapi. С этим ключом табло берётся только у FlightAware"
+    },
+    {
+      "key": "aero_limit",
+      "label": "Предел запросов FlightAware в месяц",
+      "type": "number",
+      "min": 0,
+      "default": 900,
+      "hint": "Бесплатно около 1000 запросов табло в месяц, дальше FlightAware берёт деньги. На пределе плагин остановится"
+    },
+    {
+      "key": "fast",
+      "label": "Отвечать сразу, без нейросети",
+      "type": "bool",
+      "default": true,
+      "hint": "«Ближайшая электричка» и «табло Шереметьево» разбирает сам плагин: быстрее и бесплатно"
+    }
+  ],
+  "actions": [
+    {
+      "id": "check",
+      "label": "Проверить"
+    }
+  ]
+}
