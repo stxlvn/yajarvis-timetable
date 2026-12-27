@@ -316,6 +316,38 @@ class Buses(unittest.TestCase):
         text = make(Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', (422, {'error': 'x'}))), self.MINE).say('ближайший автобус')
         self.assertEqual(text, '2ГИС не смог построить такой маршрут, назовите места точнее.')
 
+    # На Станции вместо площади за городом 2ГИС подсунул московскую улицу с похожим именем.
+    def test_lookalike_is_not_a_place(self):
+        def known(url, headers, body):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0]
+            name, x = ('улица Бородавкина', 1) if 'Бородин' in q else ('Уваровский переулок', 2) if 'Уваровк' in q else ('Казанский вокзал', 3)
+            return 200, {'result': {'items': [{'name': name, 'full_address_name': 'Москва, ' + name, 'point': {'lat': 50 + x, 'lon': 30}}]}}
+        ways = [('станция Уваровка', 'площадь Бородино'), ('Уваровка первый путь', 'Бородино, площадь'), ('ст.Уваровка', 'площадь Бородина'),
+                ('Уваровка', 'деревня Бородино')]
+        for a, b in ways:
+            for key in ('g-key', ''):
+                web = Web(self.tutu(), self.NO_TUTU, ('3.0/items', known), ('public_transport/2.0', self.GIS))
+                p = make(web, {'gis_key': key, 'buses': [{'name': '', 'from': a, 'to': b}]})
+                self.assertIn('Бородино в 22:17', p.say('Когда ближайший автобус?'), (a, b, key))
+                self.assertEqual(web.count('public_transport'), 0)
+        web = Web(self.NO_TUTU, ('3.0/items', known), ('public_transport/2.0', self.GIS))
+        p = make(web, self.MINE)
+        self.assertEqual(p.tool('city_buses', **{'from': 'Казанский вокзал', 'to': 'площадь Бородина'}),
+                         '2ГИС не нашёл «площадь Бородина», ближе всего «улица Бородавкина». Назовите место точнее.')
+
+    def test_place_names_are_compared_by_stems(self):
+        def answer(name, **more):
+            def items(url, headers, body):
+                first = 'q=Москва, Дом' in url
+                return 200, {'result': {'items': [{'name': 'Дом' if first else name, 'point': {'lat': 55 if first else 56, 'lon': 37}, **more}]}}
+            return make(Web(self.NO_TUTU, ('3.0/items', items), ('public_transport/2.0', self.GIS)), self.MINE)
+        for ask, name, more in (('МЦД Лобня', 'Лобня', {}), ('больница', 'ГКБ № 1', {'rubrics': [{'name': 'Больницы'}]}), ('Парка Победы', 'Парк Победы', {}),
+                                ('Ленина 5', 'Ленина, 5', {}), ('Тула, вокзал', 'Московский вокзал', {'full_address_name': 'Тула, Путейская, 5'}),
+                                ('улица Тверская', 'Тверская улица', {}), ('ТЦ Мега Химки', 'МЕГА', {'full_address_name': 'Химки, 8-й микрорайон'})):
+            self.assertIn('Дом — ' + name, answer(name, **more).tool('city_buses', **{'from': 'Дом', 'to': ask}), ask)
+        for ask, name in (('станция', 'Москва'), ('Тула, театр', 'Тула')):
+            self.assertIn('не нашёл', answer(name).tool('city_buses', **{'from': 'Дом', 'to': ask}), ask)
+
     def test_way_back(self):
         web = Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', self.GIS))
         self.assertIn('Метро — Дом', make(web, self.MINE).tool('city_buses', **{'from': 'Метро'}))

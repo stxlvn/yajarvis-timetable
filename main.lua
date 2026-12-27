@@ -918,15 +918,30 @@ local function bus_answer(a)
   return bus_list(rows, from, to, day, today, source)
 end
 
--- «станция Уваровка, первый путь» → «Уваровка». Адреса с номерами домов посёлками не бывают.
-local PLACE = {}
-for w in ('станция ст платформа автостанция автовокзал остановка город г поселок посёлок пос деревня село'):gmatch('[^ ]+') do PLACE[w] = true end
+local function words(list)
+  local out = {}
+  for w in list:gmatch('[^ ]+') do out[jarvis.norm(w)] = true end
+  return out
+end
+
+-- «станция Уваровка, первый путь» и «Уваровка первый путь» → «Уваровка». Адреса с цифрами посёлками не бывают.
+-- Род посёлка снимаем только спереди: в «Красном Селе» это часть имени.
+local HEAD = words('город г поселок пос деревня д село с')
+local SPOT = words('станция ст платформа пл автостанция автовокзал вокзал остановка ост площадь путь перрон первый второй третий четвертый')
 local function town(name)
-  name = trim((trim(name):gsub(',.*$', '')))
-  local head, rest = name:match('^([^ ]+) +(.+)$')
-  if head and PLACE[jarvis.norm(head)] then name = rest end
-  if name == '' or name:find('[0-9]') then return nil end
-  return name
+  name = trim(name):gsub(',.*$', ''):gsub('%.', ' ')
+  if name:find('[0-9]') then return nil end
+  local out = {}
+  for w in name:gmatch('[^ ]+') do
+    local n = jarvis.norm(w)
+    if not SPOT[n] and not (#out == 0 and HEAD[n]) then out[#out + 1] = w end
+  end
+  return #out > 0 and table.concat(out, ' ') or nil
+end
+
+-- «площадь Бородина» бывает и площадью в Бородине: «Бородина» → «Бородино». Догадка, поэтому только в крайнем случае.
+local function nominative(name)
+  return name and (name:gsub('ина$', 'ино'):gsub('ова$', 'ово'):gsub('ева$', 'ево'))
 end
 
 -- Автобусы между посёлками ходят по расписанию Туту, а 2ГИС ищет дорогу внутри города.
@@ -969,35 +984,67 @@ local function gis(url, opts)
   return nil, '2ГИС: ' .. err
 end
 
+-- 2ГИС всегда что-нибудь находит: вместо площади Колумба предложит улицу Колобова. Сверяем найденное с вопросом
+-- по основам слов, а слова вроде «улица» или «остановка» не считаем: они совпадут у чего угодно.
+local COMMON = words('улица ул проспект пр переулок пер шоссе бульвар набережная проезд метро дом корпус строение торговый центр '
+  .. 'на в у и до от')
+local function similar(name, found)
+  local own = name:match('^[^,]*,(.+)$')
+  local function count(text)
+    local all, hit = 0, 0
+    for w in jarvis.norm(text):gmatch('[^ ]+') do
+      if not (COMMON[w] or SPOT[w] or HEAD[w] or w:find('^[0-9]')) then
+        all = all + 1
+        local n = utf8.len(w) or 0
+        if found:find(' ' .. cut(w, n > 5 and n - 2 or n > 3 and n - 1 or n), 1, true) then hit = hit + 1 end
+      end
+    end
+    return all, hit
+  end
+  local all, hit = count(own or name)
+  if all == 0 and own then all, hit = count(name) end
+  return hit * 2 >= all, all == 0
+end
+
 -- Остановка, адрес или место. Сначала ищем в городе из настроек колонки, если его не назвали через запятую.
 local function gis_point(name)
   local city = trim(str(tab(jarvis.info).city))
   local plain = name:find(',', 1, true) or city == '' or jarvis.norm(name) == jarvis.norm(city)
+  -- Возвращает место; если нашлось не то — nil, текст ошибки и найденное.
   local function find(q, near)
-    local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&locale=ru_RU&fields=items.point,items.adm_div&q='
-      .. jarvis.urlencode(q) .. (near and '&location=' .. near.lon .. ',' .. near.lat or '') .. '&key=' .. jarvis.urlencode(secret('gis_key')))
+    local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&locale=ru_RU'
+      .. '&fields=items.point,items.adm_div,items.full_address_name,items.rubrics&q=' .. jarvis.urlencode(q)
+      .. (near and near.lon and '&location=' .. near.lon .. ',' .. near.lat or '') .. '&key=' .. jarvis.urlencode(secret('gis_key')))
     if not data then return nil, err end
     local item = tab(tab(tab(data.result).items)[1])
     local point = tab(item.point)
     if not (tonumber(point.lat) and tonumber(point.lon)) then
       local code = tonumber(tab(data.meta).code)
       if code == 401 or code == 403 then return nil, '2ГИС не принял ключ: проверьте его и срок действия в настройках плагина' end
-      return nil, '2ГИС не нашёл «' .. name .. '»', true
+      return nil, '2ГИС не нашёл «' .. name .. '»', {}
     end
     local place
     for _, x in ipairs(tab(item.adm_div)) do
       if x.type == 'city' or x.type == 'settlement' then place = str(x.name) or place end
     end
-    return { lat = point.lat, lon = point.lon, name = str(item.name) or name, town = place }
+    local p = { lat = point.lat, lon = point.lon, name = str(item.name) or name, town = place }
+    local about = { p.name, str(item.full_name) or '', str(item.address_name) or '', str(item.full_address_name) or '' }
+    for _, r in ipairs(tab(item.rubrics)) do about[#about + 1] = str(r.name) or '' end
+    local ok, vague = similar(name, ' ' .. jarvis.norm(table.concat(about, ' ')))
+    local whole = jarvis.norm(p.name) == jarvis.norm(city)
+    if ok and not (vague and whole) then return p end
+    -- Чего в городе нет, 2ГИС подменяет самим городом («Москва, Уваровка» → «Москва») или похожим словом.
+    local other = not whole and ', ближе всего «' .. p.name .. '». Назовите место точнее' or ''
+    return nil, '2ГИС не нашёл «' .. name .. '»' .. other, p
   end
-  return remember('g2:' .. jarvis.norm((plain and '' or city .. ' ') .. name), function()
-    if plain then return find(name) end
-    local p, err, missing = find(city .. ', ' .. name)
-    -- Чего в городе нет, то 2ГИС подменяет самим городом: «Москва, Уваровка» → «Москва».
-    local swapped = p and jarvis.norm(p.name) == jarvis.norm(city)
-    if not swapped and not missing then return p, err end
-    p, err = find(name, p)
-    if p and jarvis.norm(p.name) == jarvis.norm(city) then return nil, '2ГИС не нашёл «' .. name .. '»' end
+  return remember('g3:' .. jarvis.norm((plain and '' or city .. ' ') .. name), function()
+    if plain then
+      local p, err = find(name)
+      return p, err
+    end
+    local p, err, wrong = find(city .. ', ' .. name)
+    if p or not wrong then return p, err end
+    p, err = find(name, wrong)
     return p, err
   end)
 end
@@ -1050,9 +1097,16 @@ end
 local function city_bus_answer(a, brief)
   local from, to = fill(a.from, a.to, 'buses')
   if not from then return nil, 'Скажите, откуда и куда ехать, или добавьте маршрут в настройках плагина.' end
-  local local_bus = town_buses(town(from), town(to), a, brief)
+  local from_town, to_town = town(from), town(to)
+  local local_bus = town_buses(from_town, to_town, a, brief)
   if local_bus then return local_bus end
+  local function guess() -- все точные способы кончились
+    local x, y = nominative(from_town), nominative(to_town)
+    if x ~= from_town or y ~= to_town then return town_buses(x, y, a, brief) end
+  end
   if secret('gis_key') == '' then
+    local_bus = guess()
+    if local_bus then return local_bus end
     return nil, 'Для городских автобусов нужен ключ 2ГИС, впишите его в настройках плагина.'
   end
   local t = now()
@@ -1062,7 +1116,11 @@ local function city_bus_answer(a, brief)
   if start and start < t then start = nil end
   local p, e1 = gis_point(from)
   local q, e2 = gis_point(to)
-  if not (p and q) then return nil, (e1 or e2) .. '.' end
+  if not (p and q) then
+    local_bus = guess()
+    if local_bus then return local_bus end
+    return nil, (e1 or e2) .. '.'
+  end
   if p.lat == q.lat and p.lon == q.lon then
     return nil, 'Откуда и куда получилось одно место: ' .. p.name .. '. Назовите остановки точнее.'
   end
@@ -1087,7 +1145,7 @@ local function city_bus_answer(a, brief)
   end
   if #out == 0 then
     -- Площадь или улицу Туту не знает, зато 2ГИС подсказал, в каких они посёлках.
-    local_bus = town_buses(p.town, q.town, a, brief)
+    local_bus = town_buses(p.town or from_town, q.town or to_town, a, brief) or guess()
     if local_bus then return local_bus end
     if err then return nil, err .. '.' end
     return ('%s — %s: подходящих автобусов не вижу.'):format(p.name, q.name)
