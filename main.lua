@@ -353,10 +353,12 @@ local function b64value(s, key, init, raw)
 end
 
 local function tutu_page(url)
-  local res, err
-  for _ = 1, 2 do -- связь с Туту иногда рвётся на полпути, второй попытки обычно хватает
+  local began = jarvis.now()
+  local res, err = fetch(url, { response_encoding = 'base64', timeout_ms = 7500 })
+  -- Связь с Туту иногда рвётся на полпути, второй попытки обычно хватает. Если сайт молчит, не ждём его дважды:
+  -- на весь ответ у плагина 20 секунд.
+  if not res and jarvis.now() - began < 5000 then
     res, err = fetch(url, { response_encoding = 'base64', timeout_ms = 7500 })
-    if res then break end
   end
   if not res then return nil, 'Туту: ' .. err end
   if res.status == 404 then return nil, 'Туту: такого маршрута нет', true end
@@ -924,17 +926,24 @@ local function words(list)
   return out
 end
 
--- «станция Уваровка, первый путь» и «Уваровка первый путь» → «Уваровка». Адреса с цифрами посёлками не бывают.
+-- «станция Уваровка, первый путь», «Уваровка · перрон 1» → «Уваровка». Номер выбрасываем только рядом с перроном,
+-- платформой и подобным: «Ленина 5» — это адрес, а не посёлок.
 -- Род посёлка снимаем только спереди: в «Красном Селе» это часть имени.
 local HEAD = words('город г поселок пос деревня д село с')
 local SPOT = words('станция ст платформа пл автостанция автовокзал вокзал остановка ост площадь путь перрон первый второй третий четвертый')
 local function town(name)
   name = trim(name):gsub(',.*$', ''):gsub('%.', ' ')
-  if name:find('[0-9]') then return nil end
-  local out = {}
+  local all, out = {}, {}
   for w in name:gmatch('[^ ]+') do
-    local n = jarvis.norm(w)
-    if not SPOT[n] and not (#out == 0 and HEAD[n]) then out[#out + 1] = w end
+    if jarvis.norm(w) ~= '' then all[#all + 1] = w end -- точки и тире между словами
+  end
+  local function spot(i) return all[i] and SPOT[jarvis.norm(all[i])] end
+  for i, w in ipairs(all) do
+    if w:find('[0-9]') then
+      if not (spot(i - 1) or spot(i + 1)) then return nil end
+    elseif not spot(i) and not (#out == 0 and HEAD[jarvis.norm(w)]) then
+      out[#out + 1] = w
+    end
   end
   return #out > 0 and table.concat(out, ' ') or nil
 end
@@ -947,8 +956,8 @@ end
 -- Автобусы между посёлками ходят по расписанию Туту, а 2ГИС ищет дорогу внутри города.
 local function town_buses(from, to, a, brief)
   if not (from and to) or jarvis.norm(from) == jarvis.norm(to) then return nil end
-  local list = tutu_buses(from, to)
-  if not list or #list == 0 then return nil end
+  local list, err = tutu_buses(from, to)
+  if not list or #list == 0 then return nil, err end
   local t = now()
   local today = day_of(t, home(t))
   local after = parse_clock(a.time_after)
@@ -1098,15 +1107,18 @@ local function city_bus_answer(a, brief)
   local from, to = fill(a.from, a.to, 'buses')
   if not from then return nil, 'Скажите, откуда и куда ехать, или добавьте маршрут в настройках плагина.' end
   local from_town, to_town = town(from), town(to)
-  local local_bus = town_buses(from_town, to_town, a, brief)
+  local local_bus, tutu_err = town_buses(from_town, to_town, a, brief)
   if local_bus then return local_bus end
-  local function guess() -- все точные способы кончились
-    local x, y = nominative(from_town), nominative(to_town)
-    if x ~= from_town or y ~= to_town then return town_buses(x, y, a, brief) end
+  -- Точные способы кончились. Посёлок мог подсказать 2ГИС, даже если нашёл только одно из двух мест.
+  local function guess(p, q)
+    if tutu_err then return nil end
+    local x, y = p and p.town or from_town, q and q.town or to_town
+    return town_buses(x, y, a, brief) or town_buses(nominative(x), nominative(y), a, brief)
   end
   if secret('gis_key') == '' then
     local_bus = guess()
     if local_bus then return local_bus end
+    if tutu_err then return nil, tutu_err .. '.' end
     return nil, 'Для городских автобусов нужен ключ 2ГИС, впишите его в настройках плагина.'
   end
   local t = now()
@@ -1117,9 +1129,9 @@ local function city_bus_answer(a, brief)
   local p, e1 = gis_point(from)
   local q, e2 = gis_point(to)
   if not (p and q) then
-    local_bus = guess()
+    local_bus = guess(p, q)
     if local_bus then return local_bus end
-    return nil, (e1 or e2) .. '.'
+    return nil, (tutu_err or e1 or e2) .. '.'
   end
   if p.lat == q.lat and p.lon == q.lon then
     return nil, 'Откуда и куда получилось одно место: ' .. p.name .. '. Назовите остановки точнее.'
@@ -1145,7 +1157,7 @@ local function city_bus_answer(a, brief)
   end
   if #out == 0 then
     -- Площадь или улицу Туту не знает, зато 2ГИС подсказал, в каких они посёлках.
-    local_bus = town_buses(p.town or from_town, q.town or to_town, a, brief) or guess()
+    local_bus = guess(p, q)
     if local_bus then return local_bus end
     if err then return nil, err .. '.' end
     return ('%s — %s: подходящих автобусов не вижу.'):format(p.name, q.name)

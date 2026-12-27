@@ -323,7 +323,8 @@ class Buses(unittest.TestCase):
             name, x = ('улица Бородавкина', 1) if 'Бородин' in q else ('Уваровский переулок', 2) if 'Уваровк' in q else ('Казанский вокзал', 3)
             return 200, {'result': {'items': [{'name': name, 'full_address_name': 'Москва, ' + name, 'point': {'lat': 50 + x, 'lon': 30}}]}}
         ways = [('станция Уваровка', 'площадь Бородино'), ('Уваровка первый путь', 'Бородино, площадь'), ('ст.Уваровка', 'площадь Бородина'),
-                ('Уваровка', 'деревня Бородино')]
+                ('Уваровка', 'деревня Бородино'), ('Станция Уваровка · перрон 1', 'пл. Бородино'), ('ст. Уваровка 1 путь', 'Бородино'),
+                ('Уваровка, 1-й путь', 'Бородино'), ('платформа 2 Уваровка', 'Бородино')]
         for a, b in ways:
             for key in ('g-key', ''):
                 web = Web(self.tutu(), self.NO_TUTU, ('3.0/items', known), ('public_transport/2.0', self.GIS))
@@ -334,6 +335,29 @@ class Buses(unittest.TestCase):
         p = make(web, self.MINE)
         self.assertEqual(p.tool('city_buses', **{'from': 'Казанский вокзал', 'to': 'площадь Бородина'}),
                          '2ГИС не нашёл «площадь Бородина», ближе всего «улица Бородавкина». Назовите место точнее.')
+
+    def test_town_from_gis_when_the_other_place_is_missing(self):
+        web = Web(self.tutu(), self.NO_TUTU, self.PLACE)
+        p = make(web, {'gis_key': 'g-key', 'buses': [{'name': '', 'from': 'Лесная', 'to': 'Бородина'}]})
+        self.assertIn('Уваровка — Бородино в 22:17', p.say('Когда ближайший автобус?'))
+
+    def test_silent_tutu_is_not_asked_again(self):
+        for wait, tries in ((7.5, 1), (0.3, 2)):  # молчит до предела — одна попытка, оборвал сразу — две
+            clock = [NOW * 1000]
+            def silent(*args):
+                clock[0] += int(wait * 1000)
+                return RuntimeError('таймаут')
+            web = Web(('bus.tutu.ru', silent), self.PLACE, ('public_transport/2.0', self.GIS))
+            for key, to, reply in (('', 'Бородино', 'Туту: нет связи.'), ('g-key', 'Нигдеево', 'Туту: нет связи.'), ('g-key', 'Бородино', 'автобус 24к')):
+                web.seen.clear()
+                p = Plugin({'gis_key': key, 'buses': [{'name': '', 'from': 'Уваровка', 'to': to}]}, web=web, clock=lambda: clock[0])
+                self.assertIn(reply, p.say('Когда ближайший автобус?'), (wait, key, to))
+                self.assertEqual(web.count('bus.tutu.ru'), tries, (wait, key, to))
+
+    def test_address_is_not_a_village(self):
+        web = Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', self.GIS))
+        make(web, self.MINE).tool('city_buses', **{'from': 'Ленина 5', 'to': 'Метро'})
+        self.assertEqual(web.count('bus.tutu.ru'), 0)
 
     def test_place_names_are_compared_by_stems(self):
         def answer(name, **more):
