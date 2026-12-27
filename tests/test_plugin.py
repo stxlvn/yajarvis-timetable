@@ -200,10 +200,10 @@ class Buses(unittest.TestCase):
     def test_weekdays(self):
         web = Web(('bus.tutu.ru', self.offers()))
         text = make(web).tool('intercity_buses', **{'from': 'Москва', 'to': 'Ростов-на-Дону', 'date': 'завтра'})  # воскресенье
-        self.assertIn('08:00 рейс 1, МПП, от: Гостиница "Дон", до: Автовокзал, прибытие в 11:00, в пути 3 часа, билет примерно 1380 рублей', text)
+        self.assertIn('08:00 рейс 1, МПП, от: Гостиница "Дон", до: Автовокзал, прибытие в 11:00, в пути 3 часа, билет 1380 рублей', text)
         self.assertNotIn('рейс 2', text)
         self.assertIn('10:00 рейс 3', text)
-        self.assertIn('10:30 рейс 4, МПП, от: Гостиница "Дон", до: Автовокзал, прибытие в 13:30, в пути 3 часа, билет примерно 1380 рублей, ходит не каждый день', text)
+        self.assertIn('10:30 рейс 4, МПП, от: Гостиница "Дон", до: Автовокзал, прибытие в 13:30, в пути 3 часа, билет 1380 рублей, ходит не каждый день', text)
         self.assertEqual(web.count('расписание_автобусов/Москва/Ростов-на-Дону/'), 1)
 
     def test_no_route(self):
@@ -220,11 +220,26 @@ class Buses(unittest.TestCase):
                               {'names': ['8'], 'subtype': 'trolleybus', 'subtype_name': 'троллейбус'}]}]},
            {'pedestrian': False, 'total_duration': 1528, 'schedules': [{'period': 5, 'precise_time': '', 'start_time_utc': NOW + 60, 'type': 'periodic'}],
             'movements': [{'type': 'passage', 'waypoint': {'name': 'Рынок'}, 'routes': [{'names': ['24к'], 'subtype': 'bus', 'subtype_name': 'автобус'}]}]}]
-    PLACE = ('3.0/items', {'meta': {'code': 200}, 'result': {'items': [{'name': 'Метро', 'point': {'lat': 55.1, 'lon': 82.9}}]}})
+    # Чего в городе нет, 2ГИС подменяет самим городом: так на Станции получилось «Москва — Москва».
+    KNOWN = {'Москва': (55.7, 37.6), 'Москва, Дом': (55.1, 82.9), 'Москва, Метро': (55.2, 82.8), 'Уваровка': (55.5, 35.61), 'Бородино': (55.54, 35.82),
+             'площадь Бородина': (55.55, 35.83), 'Лесная': (55.51, 35.62)}
+    TOWNS = {'площадь Бородина': 'Бородино', 'Лесная': 'Уваровка'}
+
+    def place(url, headers, body, known=KNOWN, towns=TOWNS):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0]
+        q = q if q in known else 'Москва' if q.startswith('Москва, ') else None
+        if not q:
+            return 200, {'meta': {'code': 404, 'error': {'type': 'itemNotFound'}}}
+        div = [{'type': 'region', 'name': 'Московская область'}, {'type': 'settlement', 'name': towns[q]}] if q in towns else []
+        return 200, {'meta': {'code': 200}, 'result': {'items': [
+            {'name': q.split(', ')[-1], 'point': dict(zip(('lat', 'lon'), known[q])), 'adm_div': div}]}}
+
+    PLACE = ('3.0/items', place)
+    NO_TUTU = ('bus.tutu.ru', (404, b''))
     MINE = {'gis_key': 'g-key', 'buses': [{'name': 'до метро', 'from': 'Дом', 'to': 'Метро'}]}
 
     def test_city(self):
-        web = Web(self.PLACE, ('public_transport/2.0', self.GIS))
+        web = Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', self.GIS))
         p = make(web, self.MINE)
         self.assertEqual(p.say('Когда ближайший автобус?'),
                          'До «Метро»: автобус 6 или троллейбус 8, остановка «Покрышкина», отправление в 22:06, 22:12, весь путь 46 минут. '
@@ -237,9 +252,74 @@ class Buses(unittest.TestCase):
         self.assertNotIn('Покрышкина', p.tool('city_buses', number='24К'))
 
     def test_city_errors(self):
-        self.assertIn('нужен ключ 2ГИС', make(Web()).tool('city_buses', **{'from': 'Дом', 'to': 'Метро'}))
-        self.assertIn('не принял ключ', make(Web(('3.0/items', (403, {'meta': {'code': 403}}))), self.MINE).say('автобус до метро'))
-        self.assertIn('не вижу', make(Web(self.PLACE, ('public_transport/2.0', (204, b''))), self.MINE).say('ближайший автобус'))
+        self.assertIn('нужен ключ 2ГИС', make(Web(self.NO_TUTU)).tool('city_buses', **{'from': 'Дом', 'to': 'Метро'}))
+        self.assertIn('не принял ключ', make(Web(self.NO_TUTU, ('3.0/items', (403, {'meta': {'code': 403}}))), self.MINE).say('автобус до метро'))
+        self.assertIn('не вижу', make(Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', (204, b''))), self.MINE).say('ближайший автобус'))
+
+    # Рейсы как у Туту на странице «Уваровка — Бородино»: 10 и 11 — остановки пассажира, 12 — конец маршрута.
+    def village(self, approximate=True):
+        def offer(num, hour, minute, ride, end=11, late=0):
+            ts = calendar.timegm((2026, 12, 23, hour, minute, 0)) - 10800
+            at = lambda x: {'timestamp': x, 'timezoneOffset': 'UTC+0300'}
+            stop = lambda i, x: {'busStopId': i, 'departureTime': at(x), 'arrivalTime': None}
+            return {'runNumber': num, 'carrierName': 'МПП', 'departureDateTime': at(ts), 'arrivalDateTime': at(ts + ride * 60 + late),
+                    'departurePoint': 10 if end == 11 else 9, 'arrivalPoint': end, 'price': {'value': 631}, 'approximatedPrice': approximate,
+                    'duration': ride, 'activeDays': 127, 'activeDaysData': {'mode': 'exactWeekdays'},
+                    'stops': [stop(10, ts), stop(11, ts + ride * 60)]}
+        stop = lambda i, n: {'id': i, 'names': [{'langCode': 'ru_RU', 'name': n}]}
+        acts = [{'type': 'schedule/setScheduleOffers', 'payload': [offer('012', 0, 6, 15, late=86400), offer('012', 22, 17, 18), offer('388', 22, 40, 13, end=12),
+                                                                   offer('012', 23, 5, 17)]},
+                {'type': 'root/addReferences', 'payload': {'busStops': [stop(9, 'Можайск'), stop(10, 'ст.Уваровка'), stop(11, 'Бородино'), stop(12, 'Гагарин')]}}]
+        return page(json.dumps(acts, ensure_ascii=False, separators=(',', ':')))
+
+    HOME = {'gis_key': 'g-key', 'buses': [{'name': 'в деревню', 'from': 'станция Уваровка', 'to': 'Бородино'}]}
+
+    def tutu(self, **kw):
+        return ('расписание_автобусов/Уваровка/Бородино/', self.village(**kw))
+
+    def test_villages_without_gis(self):
+        web = Web(self.tutu(), self.NO_TUTU)
+        for settings in (self.HOME, {**self.HOME, 'gis_key': ''}):
+            p = make(web, settings)
+            self.assertEqual(p.say('Когда ближайший автобус?'), 'Ближайший автобус Уваровка — Бородино в 22:17, через 17 минут, рейс 012, '
+                             'прибывает в 22:35. Потом в 22:40 и 23:05.')
+        text = p.tool('city_buses', **{'from': 'Уваровка', 'to': 'Бородино'})
+        self.assertIn('22:17 рейс 012, МПП, от: ст.Уваровка, до: Бородино, прибытие в 22:35, в пути 18 минут\n', text)
+        self.assertIn('22:40 рейс 388, МПП, от: ст.Уваровка, до: Бородино, прибытие в 22:53, в пути 13 минут, конечная: Гагарин\n', text)
+        self.assertNotIn('Можайск', text, 'начало маршрута — не остановка посадки')
+        self.assertNotIn('22:17', p.tool('city_buses', number='388'))
+        self.assertEqual(web.count('2gis.com'), 0)
+
+    def test_village_after_midnight_and_price(self):
+        p = make(Web(self.tutu(approximate=False)))
+        text = p.tool('intercity_buses', **{'from': 'Уваровка', 'to': 'Бородино', 'date': 'завтра'})
+        self.assertIn('00:06 рейс 012, МПП, от: ст.Уваровка, до: Бородино, прибытие в 00:21, в пути 15 минут, билет 631 рубль', text)
+        self.assertNotIn('билет', make(Web(self.tutu())).tool('intercity_buses', **{'from': 'Уваровка', 'to': 'Бородино'}))
+        late = make(Web(self.tutu()), self.HOME, now=NOW + 5400)  # 23:30, сегодня автобусов уже нет
+        self.assertIn('завтра в 00:06, рейс 012, прибывает в 00:21. Потом в 22:17', late.say('ближайший автобус'))
+
+    def test_place_outside_the_city(self):
+        web = Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', self.GIS))
+        store = {'places': json.dumps({'gp:москва уваровка': {'lat': 55.7, 'lon': 37.6, 'name': 'Москва'}}, ensure_ascii=False)}
+        text = make(web, self.HOME, store=store).tool('city_buses', **{'from': 'Уваровка', 'to': 'Бородино'})
+        self.assertIn('Городской транспорт Уваровка — Бородино', text)
+        sent = json.loads(next(x for x in web.seen if 'public_transport' in x[1])[3])
+        self.assertEqual((sent['source']['point']['lat'], sent['target']['point']['lat']), (55.5, 55.54))
+        self.assertEqual(web.count('q=Уваровка&location=37.6,55.7'), 1, 'место за городом ищем рядом с ним')
+        self.assertIn('не нашёл «Породино»', make(web, self.HOME).tool('city_buses', **{'from': 'Породино'}))
+
+    def test_square_in_a_village(self):
+        for answer in ((204, b''), (422, {'error': 'x'})):
+            web = Web(self.tutu(), self.NO_TUTU, self.PLACE, ('public_transport/2.0', answer))
+            text = make(web, self.HOME).tool('city_buses', **{'from': 'Лесная', 'to': 'площадь Бородина'})
+            self.assertIn('Автобусы Уваровка — Бородино, сегодня. Всего 3', text)
+        text = make(Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', (422, {'error': 'x'}))), self.MINE).say('ближайший автобус')
+        self.assertEqual(text, '2ГИС не смог построить такой маршрут, назовите места точнее.')
+
+    def test_way_back(self):
+        web = Web(self.NO_TUTU, self.PLACE, ('public_transport/2.0', self.GIS))
+        self.assertIn('Метро — Дом', make(web, self.MINE).tool('city_buses', **{'from': 'Метро'}))
+        self.assertIn('одно место: Дом', make(web, self.MINE).tool('city_buses', **{'from': 'Дом', 'to': 'Дом'}))
 
 
 def aero(ident, out, est, tz='Europe/Istanbul', **extra):

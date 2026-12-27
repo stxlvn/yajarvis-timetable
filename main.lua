@@ -550,9 +550,9 @@ local function routes(key)
 end
 
 -- Чего не назвали, берём из избранного маршрута.
-local function fill(from, to)
+local function fill(from, to, key)
   from, to = trim(from), trim(to)
-  local first = routes()[1]
+  local first = routes(key)[1]
   if from == '' and to == '' then
     if first then return first.from, first.to end
   elseif from == '' and first then
@@ -572,6 +572,12 @@ local function platform_text(s)
   if not s then return nil end
   s = s:gsub('пл%. ', 'платформа '):gsub('^(%d+)$', 'платформа %1')
   return s
+end
+
+local function later(times)
+  if #times == 0 then return '' end
+  local tail = table.remove(times)
+  return ' Потом в ' .. (#times > 0 and table.concat(times, ', ') .. ' и ' or '') .. tail .. '.'
 end
 
 -- which: 'first' | 'last' | nil; brief — короткий ответ для голоса, иначе список для модели.
@@ -616,11 +622,7 @@ local function suburban_answer(a, brief)
     text = text .. extra(s) .. '.'
     local more = {}
     for i = 2, math.min(#rows, limit()) do more[#more + 1] = hm(rows[i].dep, rows[i].off) end
-    if #more > 0 then
-      local tail = table.remove(more)
-      text = text .. ' Потом в ' .. (#more > 0 and table.concat(more, ', ') .. ' и ' or '') .. tail .. '.'
-    end
-    return text
+    return text .. later(more)
   end
   local out = { ('Электрички %s, %s. Сейчас %s.'):format(title, when, hm(t, off)) }
   for i = 1, math.min(#rows, 12) do
@@ -801,8 +803,27 @@ local function tutu_buses(from, to)
     if not offers then return nil, 'Туту изменил страницу, расписание не читается' end
     local refs = b64find(page, '"root/addReferences","payload":{', 0)
     local stops = refs and b64value(page, '"busStops":', refs, true) or ''
+    -- departurePoint и arrivalPoint — концы всего маршрута, а время дано для остановок пассажира: ищем их по времени.
+    local function stop_at(o, at, id)
+      local found
+      local function same(x) -- дату не сверяем: у ночных рейсов Туту сбивается на сутки
+        x = tonumber(tab(x).timestamp)
+        return x and tonumber(at) and (x - at) % 86400 == 0
+      end
+      for _, s in ipairs(tab(o.stops)) do
+        if same(s.departureTime) or same(s.arrivalTime) then
+          if s.busStopId == id then return tostring(id) end
+          found = found or tostring(s.busStopId)
+        end
+      end
+      return found or not o.stops and tostring(id) or nil
+    end
     local need = {}
-    for _, o in ipairs(offers) do need[tostring(o.departurePoint)], need[tostring(o.arrivalPoint)] = true, true end
+    for _, o in ipairs(offers) do
+      o.board = stop_at(o, tab(o.departureDateTime).timestamp, o.departurePoint)
+      o.leave = stop_at(o, tab(o.arrivalDateTime).timestamp, o.arrivalPoint)
+      for _, id in ipairs({ o.board or false, o.leave or false, tostring(o.arrivalPoint) }) do need[id] = true end
+    end
     local names = stop_names(stops, need)
     local list = {}
     for _, o in ipairs(offers) do
@@ -815,18 +836,57 @@ local function tutu_buses(from, to)
       local dep, off = moment(o.departureDateTime)
       local arr, off2 = moment(o.arrivalDateTime)
       local mode = tab(o.activeDaysData).mode
+      local ride = math.tointeger(tonumber(o.duration))
+      ride = ride and ride > 0 and ride * 60 or arr and dep and arr - dep
+      -- У рейсов после полуночи прибытие бывает записано на сутки позже, чем следует из времени в пути.
+      if arr and dep then arr = arr - (arr - dep - ride + 43200) // 86400 * 86400 end
+      local final = names[tostring(o.arrivalPoint)]
       if dep then
         list[#list + 1] = {
           dep = dep, off = off, arr = arr, off2 = off2, num = str(o.runNumber), carrier = str(o.carrierName),
-          from = names[tostring(o.departurePoint)], to = names[tostring(o.arrivalPoint)],
+          from = names[o.board or ''], to = names[o.leave or ''], ride = ride,
+          final = o.leave ~= tostring(o.arrivalPoint) and final or nil,
           -- Биты дней недели, младший — понедельник. nil — ходит по особому графику.
           days = mode == 'daily' and 127 or mode == 'exactWeekdays' and math.tointeger(tonumber(o.activeDays)) or nil,
-          price = math.tointeger(tonumber(tab(o.price).value)),
+          -- Приблизительную цену Туту считает сам и промахивается в разы: 631 рубль за 17 минут или вовсе 0.
+          price = o.approximatedPrice ~= true and math.tointeger(tonumber(tab(o.price).value)) or nil,
         }
       end
     end
     return list
   end)
+end
+
+-- Рейсы Туту на нужный день, начиная с момента t и не раньше after.
+local function bus_rows(list, day, after, t)
+  local rows = {}
+  for _, s in ipairs(list or {}) do
+    local shift = (day - day_of(s.dep, s.off)) * 86400
+    local dep = s.dep + shift
+    if (not s.days or s.days >> (weekday(day) + 6) % 7 & 1 == 1) and dep >= t and (dep + s.off) % 86400 >= after then
+      rows[#rows + 1] = { s = s, dep = dep, arr = s.arr and s.arr + shift, note = not s.days }
+    end
+  end
+  table.sort(rows, function(x, y) return x.dep < y.dep end)
+  return rows
+end
+
+local function bus_list(rows, from, to, day, today, source)
+  local out = { ('Автобусы %s — %s, %s. Всего %d. Время местное.'):format(from, to, day_name(day, today), #rows) }
+  for i = 1, math.min(#rows, 15) do
+    local r = rows[i]
+    local s = r.s
+    out[#out + 1] = hm(r.dep, s.off) .. (s.num and ' рейс ' .. s.num or '') .. (s.carrier and ', ' .. s.carrier or '')
+      .. (s.from and ', от: ' .. s.from or '') .. (s.to and ', до: ' .. s.to or '')
+      .. (r.arr and ', прибытие ' .. (day_of(r.arr, s.off2) ~= day and day_name(day_of(r.arr, s.off2), today) .. ' ' or '')
+        .. 'в ' .. hm(r.arr, s.off2) .. ', в пути ' .. span(s.ride or r.arr - r.dep) or '')
+      .. (s.final and ', конечная: ' .. s.final or '')
+      .. (s.price and ', билет ' .. plural(s.price, 'рубль', 'рубля', 'рублей') or '')
+      .. (r.note and ', ходит не каждый день, дату надо уточнить' or '')
+  end
+  if #rows > 15 then out[#out + 1] = ('И ещё %d.'):format(#rows - 15) end
+  out[#out + 1] = 'Источник: ' .. source .. '.'
+  return table.concat(out, '\n')
 end
 
 local function bus_answer(a)
@@ -839,15 +899,9 @@ local function bus_answer(a)
   if not day then return nil, 'Не понял дату.' end
   if day < today then return nil, 'Этот день уже прошёл.' end
   local after = parse_clock(a.time_after) or 0
-  local rows, source = {}, 'Туту'
+  local source = 'Туту'
   local list, err = tutu_buses(from, to)
-  for _, s in ipairs(list or {}) do
-    local shift = (day - day_of(s.dep, s.off)) * 86400
-    local dep = s.dep + shift
-    if (not s.days or s.days >> (weekday(day) + 6) % 7 & 1 == 1) and dep >= t and (dep + s.off) % 86400 >= after then
-      rows[#rows + 1] = { s = s, dep = dep, arr = s.arr and s.arr + shift, note = not s.days }
-    end
-  end
+  local rows = bus_rows(list, day, after, t)
   if #rows == 0 and secret('yandex_key') ~= '' then
     local x, e1 = yandex_point(from)
     local y, e2 = yandex_point(to)
@@ -860,23 +914,48 @@ local function bus_answer(a)
     end
   end
   if err then return nil, err .. '.' end
-  table.sort(rows, function(x, y) return x.dep < y.dep end)
-  local when = day_name(day, today)
-  if #rows == 0 then return ('%s — %s: прямых автобусов %s не вижу.'):format(from, to, when) end
-  local out = { ('Автобусы %s — %s, %s. Всего %d. Время местное.'):format(from, to, when, #rows) }
-  for i = 1, math.min(#rows, 15) do
-    local r = rows[i]
-    local s = r.s
-    out[#out + 1] = hm(r.dep, s.off) .. (s.num and ' рейс ' .. s.num or '') .. (s.carrier and ', ' .. s.carrier or '')
-      .. (s.from and ', от: ' .. s.from or '') .. (s.to and ', до: ' .. s.to or '')
-      .. (r.arr and ', прибытие ' .. (day_of(r.arr, s.off2) ~= day and day_name(day_of(r.arr, s.off2), today) .. ' ' or '')
-        .. 'в ' .. hm(r.arr, s.off2) .. ', в пути ' .. span(r.arr - r.dep) or '')
-      .. (s.price and ', билет примерно ' .. plural(s.price, 'рубль', 'рубля', 'рублей') or '')
-      .. (r.note and ', ходит не каждый день, дату надо уточнить' or '')
+  if #rows == 0 then return ('%s — %s: прямых автобусов %s не вижу.'):format(from, to, day_name(day, today)) end
+  return bus_list(rows, from, to, day, today, source)
+end
+
+-- «станция Уваровка, первый путь» → «Уваровка». Адреса с номерами домов посёлками не бывают.
+local PLACE = {}
+for w in ('станция ст платформа автостанция автовокзал остановка город г поселок посёлок пос деревня село'):gmatch('[^ ]+') do PLACE[w] = true end
+local function town(name)
+  name = trim((trim(name):gsub(',.*$', '')))
+  local head, rest = name:match('^([^ ]+) +(.+)$')
+  if head and PLACE[jarvis.norm(head)] then name = rest end
+  if name == '' or name:find('[0-9]') then return nil end
+  return name
+end
+
+-- Автобусы между посёлками ходят по расписанию Туту, а 2ГИС ищет дорогу внутри города.
+local function town_buses(from, to, a, brief)
+  if not (from and to) or jarvis.norm(from) == jarvis.norm(to) then return nil end
+  local list = tutu_buses(from, to)
+  if not list or #list == 0 then return nil end
+  local t = now()
+  local today = day_of(t, home(t))
+  local after = parse_clock(a.time_after)
+  local number = jarvis.norm(tostring(a.number or '')):gsub('^0+', '')
+  local mine = {}
+  for _, s in ipairs(list) do
+    if number == '' or jarvis.norm(s.num or ''):gsub('^0+', '') == number then mine[#mine + 1] = s end
   end
-  if #rows > 15 then out[#out + 1] = ('И ещё %d.'):format(#rows - 15) end
-  out[#out + 1] = 'Источник: ' .. source .. '.'
-  return table.concat(out, '\n')
+  local day = today
+  local rows = bus_rows(mine, day, after or 0, t)
+  if #rows == 0 and not after then
+    day = today + 1
+    rows = bus_rows(mine, day, 0, t)
+  end
+  if #rows == 0 then return nil end
+  if not brief then return bus_list(rows, from, to, day, today, 'Туту') end
+  local r, more = rows[1], {}
+  local s, wait = r.s, r.dep - t
+  for i = 2, math.min(#rows, limit()) do more[#more + 1] = hm(rows[i].dep, rows[i].s.off) end
+  return ('Ближайший автобус %s — %s%s в %s%s%s%s.%s'):format(from, to, day ~= today and ' завтра' or '', hm(r.dep, s.off),
+    day == today and wait < 3 * 3600 and ', ' .. (wait < 60 and 'прямо сейчас' or 'через ' .. span(wait)) or '',
+    s.num and ', рейс ' .. s.num or '', r.arr and ', прибывает в ' .. hm(r.arr, s.off2) or '', later(more))
 end
 
 ---------------------------------------------------------------- городские автобусы
@@ -886,25 +965,40 @@ local function gis(url, opts)
   if data then return data end
   if status == 401 or status == 403 then return nil, '2ГИС не принял ключ: проверьте его и срок действия в настройках плагина' end
   if status == 429 then return nil, '2ГИС: закончился лимит запросов' end
+  if status == 400 or status == 422 then return nil, '2ГИС не смог построить такой маршрут, назовите места точнее' end
   return nil, '2ГИС: ' .. err
 end
 
--- Остановка, адрес или место. Город берём из настроек колонки, если его не назвали через запятую.
+-- Остановка, адрес или место. Сначала ищем в городе из настроек колонки, если его не назвали через запятую.
 local function gis_point(name)
   local city = trim(str(tab(jarvis.info).city))
-  local q = (name:find(',', 1, true) or city == '') and name or city .. ', ' .. name
-  return remember('gp:' .. jarvis.norm(q), function()
-    local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&locale=ru_RU&fields=items.point&q='
-      .. jarvis.urlencode(q) .. '&key=' .. jarvis.urlencode(secret('gis_key')))
+  local plain = name:find(',', 1, true) or city == '' or jarvis.norm(name) == jarvis.norm(city)
+  local function find(q, near)
+    local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&locale=ru_RU&fields=items.point,items.adm_div&q='
+      .. jarvis.urlencode(q) .. (near and '&location=' .. near.lon .. ',' .. near.lat or '') .. '&key=' .. jarvis.urlencode(secret('gis_key')))
     if not data then return nil, err end
     local item = tab(tab(tab(data.result).items)[1])
     local point = tab(item.point)
     if not (tonumber(point.lat) and tonumber(point.lon)) then
       local code = tonumber(tab(data.meta).code)
       if code == 401 or code == 403 then return nil, '2ГИС не принял ключ: проверьте его и срок действия в настройках плагина' end
-      return nil, '2ГИС не нашёл «' .. q .. '»'
+      return nil, '2ГИС не нашёл «' .. name .. '»', true
     end
-    return { lat = point.lat, lon = point.lon, name = str(item.name) or name }
+    local place
+    for _, x in ipairs(tab(item.adm_div)) do
+      if x.type == 'city' or x.type == 'settlement' then place = str(x.name) or place end
+    end
+    return { lat = point.lat, lon = point.lon, name = str(item.name) or name, town = place }
+  end
+  return remember('g2:' .. jarvis.norm((plain and '' or city .. ' ') .. name), function()
+    if plain then return find(name) end
+    local p, err, missing = find(city .. ', ' .. name)
+    -- Чего в городе нет, то 2ГИС подменяет самим городом: «Москва, Уваровка» → «Москва».
+    local swapped = p and jarvis.norm(p.name) == jarvis.norm(city)
+    if not swapped and not missing then return p, err end
+    p, err = find(name, p)
+    if p and jarvis.norm(p.name) == jarvis.norm(city) then return nil, '2ГИС не нашёл «' .. name .. '»' end
+    return p, err
   end)
 end
 
@@ -954,14 +1048,13 @@ local function gis_routes(from, to, start)
 end
 
 local function city_bus_answer(a, brief)
+  local from, to = fill(a.from, a.to, 'buses')
+  if not from then return nil, 'Скажите, откуда и куда ехать, или добавьте маршрут в настройках плагина.' end
+  local local_bus = town_buses(town(from), town(to), a, brief)
+  if local_bus then return local_bus end
   if secret('gis_key') == '' then
     return nil, 'Для городских автобусов нужен ключ 2ГИС, впишите его в настройках плагина.'
   end
-  local from, to = trim(a.from), trim(a.to)
-  local first = tab(tab(jarvis.settings.buses)[1])
-  if from == '' then from = trim(str(first.from)) end
-  if to == '' then to = trim(str(first.to)) end
-  if from == '' or to == '' then return nil, 'Скажите, откуда и куда ехать, или добавьте маршрут в настройках плагина.' end
   local t = now()
   local off = home(t)
   local clock = parse_clock(a.time_after)
@@ -970,11 +1063,13 @@ local function city_bus_answer(a, brief)
   local p, e1 = gis_point(from)
   local q, e2 = gis_point(to)
   if not (p and q) then return nil, (e1 or e2) .. '.' end
+  if p.lat == q.lat and p.lon == q.lon then
+    return nil, 'Откуда и куда получилось одно место: ' .. p.name .. '. Назовите остановки точнее.'
+  end
   local list, err = gis_routes(p, q, start)
-  if not list then return nil, err .. '.' end
   local number = jarvis.norm(tostring(a.number or ''))
   local out = {}
-  for _, r in ipairs(list) do
+  for _, r in ipairs(list or {}) do
     if number == '' or r.legs[1].numbers[number] then
       local times, every = {}, nil
       for _, x in ipairs(r.times) do
@@ -990,7 +1085,13 @@ local function city_bus_answer(a, brief)
       out[#out + 1] = line
     end
   end
-  if #out == 0 then return ('%s — %s: подходящих автобусов не вижу.'):format(p.name, q.name) end
+  if #out == 0 then
+    -- Площадь или улицу Туту не знает, зато 2ГИС подсказал, в каких они посёлках.
+    local_bus = town_buses(p.town, q.town, a, brief)
+    if local_bus then return local_bus end
+    if err then return nil, err .. '.' end
+    return ('%s — %s: подходящих автобусов не вижу.'):format(p.name, q.name)
+  end
   if brief then
     return ('До «%s»: %s.'):format(q.name, table.concat(out, '. ', 1, math.min(#out, 2)))
   end
@@ -1518,7 +1619,7 @@ end
 -- Автобус без маршрута из настроек может быть и городским, и дальним: такое решает модель.
 local function bus_command(text)
   local ask, tail = split(text, COACH)
-  if not ask or ask.date or ask.which or secret('gis_key') == '' then return nil end
+  if not ask or ask.date or ask.which then return nil end
   local mine = tail == '' and routes('buses')[1] or favourite('buses', tail)
   if not mine then return nil end
   return { from = mine.from, to = mine.to }
@@ -1574,15 +1675,16 @@ local function check()
     local list, err = yandex_board('SVO', 'departure', day_of(now(), 10800))
     out[#out + 1] = list and 'Яндекс Расписания: ключ работает.' or err .. '.'
   end
+  local mine = routes('buses')[1]
+  if mine then
+    local text, err = city_bus_answer(mine, true)
+    out[#out + 1] = text or err
+  end
   if secret('gis_key') ~= '' then
-    local mine = routes('buses')[1]
-    if mine then
-      local text, err = city_bus_answer(mine, true)
-      out[#out + 1] = text or err
-    else
-      local p, err = gis_point('автовокзал')
-      out[#out + 1] = p and '2ГИС: ключ работает.' or err .. '.'
-    end
+    local data, err = gis('https://catalog.api.2gis.com/3.0/items?page_size=1&q=' .. jarvis.urlencode('Москва, вокзал')
+      .. '&key=' .. jarvis.urlencode(secret('gis_key')))
+    local code = data and tonumber(tab(data.meta).code) or 200
+    out[#out + 1] = data and code ~= 401 and code ~= 403 and '2ГИС: ключ работает.' or (err or '2ГИС не принял ключ') .. '.'
   end
   if secret('aero_key') ~= '' then
     aero_denied = nil
@@ -1655,12 +1757,12 @@ return {
     },
     {
       name = 'intercity_buses',
-      description = 'Расписание междугородних автобусов между двумя городами на дату: время, автовокзалы, перевозчик, цена.',
+      description = 'Расписание автобусов между двумя городами, посёлками или деревнями на дату: время, остановки, перевозчик, цена.',
       parameters = {
         type = 'object',
         properties = {
-          from = { type = 'string', description = 'Город отправления в именительном падеже: Москва' },
-          to = { type = 'string', description = 'Город прибытия в именительном падеже: Тула' },
+          from = { type = 'string', description = 'Город или посёлок отправления в именительном падеже: Москва' },
+          to = { type = 'string', description = 'Город или посёлок прибытия в именительном падеже: Тула' },
           date = { type = 'string', description = 'сегодня, завтра или ГГГГ-ММ-ДД. По умолчанию сегодня' },
           time_after = { type = 'string', description = 'Отправление не раньше, ЧЧ:ММ' },
         },
@@ -1670,8 +1772,8 @@ return {
     },
     {
       name = 'city_buses',
-      description = 'Городские автобусы, троллейбусы, трамваи и маршрутки между двумя местами одного города: номера, '
-        .. 'остановка посадки, ближайшие отправления. Места не назвали — не передавай их, возьмётся маршрут из настроек.',
+      description = 'Ближайшие городские и пригородные автобусы, троллейбусы, трамваи и маршрутки от места до места: номера, '
+        .. 'остановка посадки, время отправления. Места не назвали — не передавай их, возьмётся маршрут из настроек.',
       parameters = {
         type = 'object',
         properties = {
